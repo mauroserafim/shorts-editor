@@ -280,7 +280,7 @@ Transcrição com tempos (duração total {total:.1f}s):
 
 Responda SÓ um JSON:
 {{"title": ["LINHA 1", "LINHA 2"],
-  "cuts": [{{"t": 0.0, "q": ["query 1", "query 2", "query 3"]}}, ...]}}
+  "cuts": [{{"t": 0.0, "lugar": "Brasil - Campinas", "q": ["query 1", "query 2", "query 3"], "safe": "query neutra"}}, ...]}}
 
 Regras:
 - title: título curto de abertura, numa linha só, em MAIÚSCULAS, português, de 2 a 5 palavras e no máximo 22 caracteres.
@@ -293,6 +293,22 @@ Regras:
   frase (ex: para "o cara não tinha carro, pegava ônibus" -> ["worker waiting crowded bus stop", "people boarding city bus",
   "bus stop morning"]). Quando falar do Brasil use "brazil"/"brazilian"/"latin america"; dos EUA, "american"/"usa".
   Nada de nomes de pessoas ou marcas. Não repita cenas.
+- lugar: ONDE se passa o que está sendo falado naquele trecho: "Brasil", "Brasil - <cidade>", "EUA", "EUA - <cidade>"
+  ou "neutro". Leia o contexto das frases vizinhas: se ele está contando como é no Brasil, o trecho é "Brasil".
+- REGRAS DE LUGAR (obrigatórias, o público é brasileiro e percebe na hora):
+  * Trecho sobre o Brasil NUNCA pode ter cena com cara de EUA (placas/letreiros em inglês, "PAY HERE", carros e placas
+    americanas, ônibus escolar amarelo, bandeira americana). Prefira cenas sem texto visível: close de mãos, dinheiro
+    em real, carro estacionado em rua comum, pessoas. Ex: "deixo 15 reais no estacionamento" ->
+    ["brazilian real money hands", "paying cash hand close up", "parked cars street"], e NUNCA "parking pay station".
+  * Cidade citada pelo nome (ex: Campinas): a 1ª busca é "<cidade> brazil"; as outras devem ser cenas GENÉRICAS sem
+    ponto turístico reconhecível (rua, trânsito, prédios comuns). NUNCA mostre outra cidade famosa (Rio, Salvador,
+    São Paulo, Nova York...) no lugar dela.
+- CHAMADA FINAL ("me segue", "se inscreve", "comenta", "compartilha"): use ["hand scrolling phone social media",
+  "thumb tapping smartphone screen", "person smiling at phone"]. Nada abstrato.
+- PROIBIDO em qualquer trecho: fundo verde/chroma key, gráficos, diagramas, animações, ilustrações, telas com
+  esquemas, imagens abstratas.
+- safe: 1 busca NEUTRA em inglês (2 a 4 palavras) para o mesmo trecho, que não tenha texto, placa nem lugar
+  reconhecível, e que combine com o "lugar" (ex: "hands counting cash", "car driving city street").
 """
     plan, last_err = None, None
     attempts = []
@@ -320,7 +336,9 @@ Regras:
         qs = c["q"] if isinstance(c["q"], list) else [c["q"]]
         qs = [str(q) for q in qs if str(q).strip()][:3]
         if qs:
-            cuts.append({"t": float(c["t"]), "q": qs[0], "qs": qs})
+            safe = str(c.get("safe") or "").strip()
+            cuts.append({"t": float(c["t"]), "q": qs[0], "qs": qs, "safe": safe,
+                         "lugar": str(c.get("lugar") or "").strip()})
     cuts.sort(key=lambda c: c["t"])
     title = [str(x).upper().replace("**", "*") for x in plan.get("title", [])][:2]
     return title, cuts
@@ -473,7 +491,7 @@ def pexels_search(q, pt=False):
     return out
 
 
-def broll_candidates(cut, per_cut=4):
+def broll_candidates(cut, per_cut=4, per_safe=2):
     seen, cands = set(), []
     for qi, q in enumerate(cut.get("qs") or [cut["q"]]):
         for c in pexels_search(q, cut.get("pt", False)):
@@ -481,9 +499,14 @@ def broll_candidates(cut, per_cut=4):
                 continue
             seen.add(c["id"])
             c["score"] = qi * 10 + c["rank"] - (4 if c["w"] >= 1920 else 0)  # busca mais específica + Full HD/4K primeiro
-            cands.append(c)
+            cands.append(dict(c))
     cands.sort(key=lambda c: c["score"])
-    return cands[:per_cut]
+    cands = cands[:per_cut]
+    # sempre inclui opções neutras (sem texto/lugar reconhecível) para a IA não ser obrigada a usar uma cena errada
+    if cut.get("safe"):
+        extra = [dict(c) for c in pexels_search(cut["safe"]) if c["id"] not in {x["id"] for x in cands}]
+        cands += extra[:per_safe]
+    return cands
 
 
 def vision_pick(cuts, out_words):
@@ -497,12 +520,17 @@ def vision_pick(cuts, out_words):
         parts = [{"text": "Você é editor de Shorts virais. Para cada CORTE, veja a fala e escolha a imagem de "
                           "b-roll que melhor ilustra a frase, com melhor qualidade visual (nítida, bonita, cinematográfica, "
                           "sem texto/marca d'água, sem parecer genérica). "
+                          "REJEITE (não escolha) imagens que: (1) mostrem um país diferente do LUGAR do trecho — ex: trecho sobre o "
+                          "Brasil com placa/letreiro em inglês como PAY HERE, carro/placa/rua com cara de EUA; (2) mostrem ponto "
+                          "turístico ou paisagem reconhecível de OUTRA cidade (ex: fala de Campinas e mostra ponte de Salvador); "
+                          "(3) sejam fundo verde, chroma key, gráfico, diagrama, animação, ilustração ou algo abstrato/estranho; "
+                          "(4) tenham texto ou marca d'água. Se TODAS as opções de um corte forem ruins, responda opcao -1. "
                           'Responda SÓ JSON: {"picks": [{"corte": N, "opcao": M}, ...]}'}]
         for i, c in batch:
             if not c.get("cands"):
                 continue
             fala = " ".join(w["word"] for w in out_words if c["t"] - 0.3 <= w["start"] < c["t"] + c["dur"])
-            parts.append({"text": f"\nCORTE {i} — fala: \"{fala}\" — ideia: {c['q']}"})
+            parts.append({"text": f"\nCORTE {i} — LUGAR: {c.get('lugar') or 'neutro'} — fala: \"{fala}\" — ideia: {c['q']}"})
             for j, cand in enumerate(c["cands"]):
                 try:
                     url = cand["thumb"] + ("&" if "?" in cand["thumb"] else "?") + "auto=compress&cs=tinysrgb&w=360"
@@ -534,13 +562,13 @@ def _contact_sheet(cands):
     import io
     from PIL import ImageDraw, ImageFont
     cw, chh = 480, 270
-    sheet = Image.new("RGB", (cw * 2, chh * 2), (0, 0, 0))
+    sheet = Image.new("RGB", (cw * 3, chh * 2), (0, 0, 0))
     d = ImageDraw.Draw(sheet)
     try:
         f = ImageFont.truetype(os.path.join(os.path.dirname(__file__), "fonts", "Anton-Regular.ttf"), 54)
     except Exception:
         f = ImageFont.load_default()
-    for j, cand in enumerate(cands[:4]):
+    for j, cand in enumerate(cands[:6]):
         try:
             url = cand["thumb"] + ("&" if "?" in cand["thumb"] else "?") + "auto=compress&cs=tinysrgb&w=480"
             im = Image.open(io.BytesIO(requests.get(url, timeout=20).content)).convert("RGB")
@@ -549,7 +577,7 @@ def _contact_sheet(cands):
         sc = max(cw / im.width, chh / im.height)
         im = im.resize((max(cw, int(im.width * sc)), max(chh, int(im.height * sc))))
         im = im.crop(((im.width - cw) // 2, (im.height - chh) // 2, (im.width - cw) // 2 + cw, (im.height - chh) // 2 + chh))
-        x, y = (j % 2) * cw, (j // 2) * chh
+        x, y = (j % 3) * cw, (j // 3) * chh
         sheet.paste(im, (x, y))
         d.rectangle([x, y, x + 62, y + 70], fill=(200, 16, 46))
         d.text((x + 16, y + 2), str(j), font=f, fill=(255, 255, 255))
@@ -566,14 +594,19 @@ def vision_pick_groq(batch, out_words):
     for k in range(0, len(items), 5):  # até 5 imagens por pedido
         group = items[k:k + 5]
         content = [{"type": "text", "text":
-                    "Você é editor de Shorts virais. Cada imagem mostra as opções de b-roll (0 a 3, número no canto) "
+                    "Você é editor de Shorts virais. Cada imagem mostra as opções de b-roll (0 a 5, número no canto) "
                     "de um CORTE. Para cada corte, escolha a opção que melhor ilustra a fala, com melhor qualidade "
                     "visual (nítida, bonita, cinematográfica, sem texto/marca d'água, sem parecer genérica). "
+                    "REJEITE (não escolha) imagens que: (1) mostrem um país diferente do LUGAR do trecho — ex: trecho sobre o "
+                    "Brasil com placa/letreiro em inglês como PAY HERE, carro/placa/rua com cara de EUA; (2) mostrem ponto "
+                    "turístico ou paisagem reconhecível de OUTRA cidade (ex: fala de Campinas e mostra ponte de Salvador); "
+                    "(3) sejam fundo verde, chroma key, gráfico, diagrama, animação, ilustração ou algo abstrato/estranho; "
+                    "(4) tenham texto ou marca d'água. Se TODAS as opções de um corte forem ruins, responda opcao -1. "
                     'Responda SÓ JSON: {"picks": [{"corte": N, "opcao": M}, ...]}'}]
         for i, c in group:
             fala = " ".join(w["word"] for w in out_words if c["t"] - 0.3 <= w["start"] < c["t"] + c["dur"])
-            content.append({"type": "text", "text": f"CORTE {i} — fala: \"{fala}\" — ideia: {c['q']} — "
-                                                    f"opções 0 a {len(c['cands'][:4]) - 1}:"})
+            content.append({"type": "text", "text": f"CORTE {i} — LUGAR: {c.get('lugar') or 'neutro'} — fala: \"{fala}\" — "
+                                                    f"ideia: {c['q']} — opções 0 a {len(c['cands'][:6]) - 1}:"})
             content.append({"type": "image_url", "image_url": {
                 "url": "data:image/jpeg;base64," + base64.b64encode(_contact_sheet(c["cands"])).decode()}})
         for model in groq_models("vision"):
@@ -874,6 +907,12 @@ def edit(src, out, words_json=None, fake_broll=False):
             used = set()
             for i, c in enumerate(cuts):
                 order = list(range(len(c["cands"])))
+                if picks.get(i) == -1:
+                    # a IA reprovou todas (país/cidade errados, abstrato...): melhor repetir um vizinho bom que errar
+                    print(f"  {c['t']:5.1f}s  todas as opções reprovadas ({c['q']})", flush=True)
+                    c["rejected"] = True
+                    c["cands"] = []
+                    continue
                 if i in picks and 0 <= picks[i] < len(order):
                     order.remove(picks[i])
                     order.insert(0, picks[i])
@@ -896,7 +935,7 @@ def edit(src, out, words_json=None, fake_broll=False):
                         return True
                 return False
             missing = [i for i, c in enumerate(cuts) if not c.get("link")]
-            if len(missing) > max(2, len(cuts) // 5):
+            if len([i for i in missing if not cuts[i].get("rejected")]) > max(2, len(cuts) // 5):
                 raise RuntimeError(f"Pexels indisponível/sem cota ({len(missing)}/{len(cuts)} trechos sem b-roll) "
                                    "— vídeo adiado")
             for i in missing:
