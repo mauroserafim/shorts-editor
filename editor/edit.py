@@ -1029,9 +1029,13 @@ def edit(src, out, words_json=None, fake_broll=False):
         else:
             last = "base"
         fc += f";[{last}]format=yuv420p[v]"
-        enc = ["-map", "[v]", "-map", "0:a", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-r", str(FPS),
+        # áudio por uma entrada separada (demuxer próprio): com vídeo e áudio saindo do mesmo arquivo, a montagem
+        # de vídeos longos travava no meio (fila de áudio cheia esperando o vídeo)
+        n_audio = sum(1 for x in inputs if x == "-i")
+        inputs += ["-i", bottom]
+        enc = ["-map", "[v]", "-map", f"{n_audio}:a", "-t", f"{total:.3f}", "-max_muxing_queue_size", "4096", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-r", str(FPS),
                "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-               "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart"]
+               "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
         try:
             run(["ffmpeg", "-y", *inputs, "-filter_complex", fc, *enc, out], timeout=int(os.getenv("COMPOSE_TIMEOUT", "480")))
         except RuntimeError as ex:
