@@ -73,7 +73,8 @@ def groq_models(kind):
 FONT = os.getenv("CAPTION_FONT", "Montserrat ExtraBold")
 FONTS_DIR = os.getenv("FONTS_DIR", "")
 
-MAX_GAP = 0.35          # pausa > isso é cortada
+CUT_PAUSES = (os.getenv("CUT_PAUSES") or "0") == "1"  # o Mauro já corta os vídeos: por padrão NÃO corta nada
+MAX_GAP = 0.35          # pausa > isso é cortada (só com CUT_PAUSES=1)
 PAD = 0.15              # respiro antes/depois da fala
 CUT_MIN, CUT_MAX = 1.8, 3.6  # duração de cada b-roll no topo
 TITLE_DUR = 3.0
@@ -159,6 +160,8 @@ def transcribe(path):
 
 # ------------------------------------------------------------ 2. cortar pausas
 def cut_pauses(words, duration):
+    if not CUT_PAUSES:  # vídeo já vem cortado: mantém tudo, só faz zoom/foco
+        return [{"src_start": 0.0, "src_end": duration, "out_start": 0.0}], duration
     segs = []
     for w in words:
         s, e = w["start"], w["end"]
@@ -189,9 +192,9 @@ def map_time(t, segs):
     return None
 
 
-ZOOM_LEVELS = [1.0, 1.14, 1.04, 1.24]   # aberto, médio, aberto, fechado
-PUSH = 0.04                              # aproximação lenta durante o plano
-PUNCH = 0.05                             # "soco" de zoom no início de cada plano
+ZOOM_LEVELS = [1.0, 1.10, 1.03, 1.17]   # aberto, médio, aberto, fechado
+PUSH = 0.03                              # aproximação lenta durante o plano
+PUNCH = 0.03                             # "soco" de zoom no início de cada plano
 SHOT_MIN, SHOT_MAX = 2.2, 3.6
 
 
@@ -243,23 +246,46 @@ def detect_faces(path, step=0.4):
     return res
 
 
+HEAD_UP = 1.15     # topo da cabeça (cabelo) acima do centro do rosto detectado, em "tamanhos de rosto"
+HEAD_DOWN = 0.95   # queixo abaixo do centro do rosto
+MARGIN = 0.05      # folga mínima (fração da altura) acima/abaixo da cabeça, mesmo no zoom máximo
+FACE_Y = 0.42      # onde fica o centro do rosto na tela de baixo (fração da altura)
+MAX_Z = max(ZOOM_LEVELS) + PUSH + PUNCH
+
+
 def crop_for(faces, s, e, src_w, src_h):
+    """Recorte da câmera + âncora do zoom. A cabeça inteira (cabelo até queixo) cabe com folga mesmo no
+    zoom máximo, e o zoom acontece em volta do rosto: nunca corta a testa."""
     pts = [f for f in faces if s <= f[0] <= e] or faces
     if pts:
         cx = statistics.median(p[1] for p in pts)
         cy = statistics.median(p[2] for p in pts)
-        fs = statistics.median(p[3] for p in pts)
+        szs = sorted(p[3] for p in pts)
+        fs = szs[min(len(szs) - 1, int(len(szs) * 0.8))]   # tamanho maior (quando chega perto da câmera)
     else:
-        cx, cy, fs = src_w / 2, src_h * 0.55, src_w * 0.35
-    cw = min(src_w, max(src_w * 0.6, fs / 0.58))   # rosto ~58% da largura (mostra a cabeça inteira)
-    ch = cw * BOT_H / W
+        cx, cy, fs = src_w / 2, src_h * 0.45, src_w * 0.3
+    need_up = HEAD_UP * fs * MAX_Z / (FACE_Y - MARGIN)
+    need_dn = HEAD_DOWN * fs * MAX_Z / (1 - FACE_Y - MARGIN)
+    ch = max(need_up, need_dn, src_h * 0.45)
+    cw = ch * W / BOT_H
+    if cw > src_w:
+        cw = src_w
+        ch = cw * BOT_H / W
     if ch > src_h:
         ch = src_h
         cw = ch * W / BOT_H
     x = min(max(0, cx - cw / 2), src_w - cw)
-    y = min(max(0, cy - ch * 0.36), src_h - ch)
+    # câmera sem espaço para afastar (recorte = largura toda): desce o rosto para a cabeça caber
+    y = min(cy - ch * FACE_Y, cy - HEAD_UP * fs - MARGIN * ch)
+    y = min(max(0, y), src_h - ch)
+    ax = min(max((cx - x) / cw, 0.0), 1.0)   # posição do rosto no recorte: âncora do zoom
+    ay = min(max((cy - y) / ch, 0.0), 1.0)
+    # zoom máximo que ainda mostra a cabeça inteira (zoom em volta do rosto)
+    zcap = min((ay - MARGIN) * ch / (HEAD_UP * fs), (1 - ay - MARGIN) * ch / (HEAD_DOWN * fs))
+    if (cy - HEAD_UP * fs - y) / ch < MARGIN:  # cabeça já colada no topo da gravação: zoom só cresce para baixo
+        ay, zcap = 0.0, 1.0
     ev = lambda v: int(v) // 2 * 2
-    return ev(cw), ev(ch), ev(x), ev(y)
+    return ev(cw), ev(ch), ev(x), ev(y), ax, ay, max(1.0, zcap)
 
 
 # ------------------------------------------------------------ 4. plano (título + b-rolls) via IA grátis do GitHub
@@ -305,6 +331,10 @@ Regras:
     São Paulo, Nova York...) no lugar dela.
 - CHAMADA FINAL ("me segue", "se inscreve", "comenta", "compartilha"): use ["hand scrolling phone social media",
   "thumb tapping smartphone screen", "person smiling at phone"]. Nada abstrato.
+- GÍRIAS E GESTOS BRASILEIROS: entenda o sentido no Brasil antes de buscar. "fazer o L" = gesto do L com a mão
+  (símbolo da campanha do Lula), NUNCA "V de vitória"/"peace sign"/"victory". Se o Pexels não tem a cena exata de um
+  gesto ou referência brasileira, NÃO invente um gesto parecido: use cena neutra ligada ao assunto (ex: política ->
+  "brazilian flag waving", "crowd political rally", "voting ballot box"). Na dúvida, cena neutra é melhor que cena errada.
 - PROIBIDO em qualquer trecho: fundo verde/chroma key, gráficos, diagramas, animações, ilustrações, telas com
   esquemas, imagens abstratas.
 - safe: 1 busca NEUTRA em inglês (2 a 4 palavras) para o mesmo trecho, que não tenha texto, placa nem lugar
@@ -524,7 +554,8 @@ def vision_pick(cuts, out_words):
                           "Brasil com placa/letreiro em inglês como PAY HERE, carro/placa/rua com cara de EUA; (2) mostrem ponto "
                           "turístico ou paisagem reconhecível de OUTRA cidade (ex: fala de Campinas e mostra ponte de Salvador); "
                           "(3) sejam fundo verde, chroma key, gráfico, diagrama, animação, ilustração ou algo abstrato/estranho; "
-                          "(4) tenham texto ou marca d'água. Se TODAS as opções de um corte forem ruins, responda opcao -1. "
+                          "(4) tenham texto ou marca d'água; (5) mostrem gesto de mão diferente do falado (ex: fala 'fazer o L', "
+                          "que é o L do Lula, e a imagem mostra V de vitória/paz ou joinha). Se TODAS as opções de um corte forem ruins, responda opcao -1. "
                           'Responda SÓ JSON: {"picks": [{"corte": N, "opcao": M}, ...]}'}]
         for i, c in batch:
             if not c.get("cands"):
@@ -601,7 +632,8 @@ def vision_pick_groq(batch, out_words):
                     "Brasil com placa/letreiro em inglês como PAY HERE, carro/placa/rua com cara de EUA; (2) mostrem ponto "
                     "turístico ou paisagem reconhecível de OUTRA cidade (ex: fala de Campinas e mostra ponte de Salvador); "
                     "(3) sejam fundo verde, chroma key, gráfico, diagrama, animação, ilustração ou algo abstrato/estranho; "
-                    "(4) tenham texto ou marca d'água. Se TODAS as opções de um corte forem ruins, responda opcao -1. "
+                    "(4) tenham texto ou marca d'água; (5) mostrem gesto de mão diferente do falado (ex: fala 'fazer o L', "
+                          "que é o L do Lula, e a imagem mostra V de vitória/paz ou joinha). Se TODAS as opções de um corte forem ruins, responda opcao -1. "
                     'Responda SÓ JSON: {"picks": [{"corte": N, "opcao": M}, ...]}'}]
         for i, c in group:
             fala = " ".join(w["word"] for w in out_words if c["t"] - 0.3 <= w["start"] < c["t"] + c["dur"])
@@ -850,15 +882,16 @@ def edit(src, out, words_json=None, fake_broll=False):
         parts = []
         for i, sh in enumerate(shots):
             d = sh["end"] - sh["start"]
-            cw, ch, x, y = crop_for(faces, sh["start"], sh["end"], W, H)
-            lvl = ZOOM_LEVELS[i % len(ZOOM_LEVELS)]
+            cw, ch, x, y, ax, ay, zcap = crop_for(faces, sh["start"], sh["end"], W, H)
+            k = min(1.0, (zcap - 1) / (MAX_Z - 1))   # menos zoom quando não cabe a cabeça inteira
+            lvl = 1 + (ZOOM_LEVELS[i % len(ZOOM_LEVELS)] - 1) * k
             # zoom: nível do plano + "soco" rápido no começo + aproximação lenta contínua (a imagem nunca fica parada)
-            z = f"({lvl}+{PUSH}*t/{d:.3f}+{PUNCH}*max(0,1-t/0.22))"
+            z = f"({lvl:.4f}+{PUSH * k:.4f}*t/{d:.3f}+{PUNCH * k:.4f}*max(0,1-t/0.22))"
             p = os.path.join(tmp, f"bot{i:03d}.mp4")
             run(["ffmpeg", "-y", "-ss", f"{sh['start']:.3f}", "-i", norm, "-t", f"{d:.3f}", "-an",
                  "-vf", f"crop={cw}:{ch}:{x}:{y},scale={W}:{BOT_H},"
                         f"scale=w='2*trunc({W}*{z}/2)':h='2*trunc({BOT_H}*{z}/2)':eval=frame:flags=bicubic,"
-                        f"crop={W}:{BOT_H}:'(in_w-{W})/2':'(in_h-{BOT_H})*0.35',setsar=1",
+                        f"crop={W}:{BOT_H}:'(in_w-{W})*{ax:.3f}':'(in_h-{BOT_H})*{ay:.3f}',setsar=1",
                  "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", p])
             parts.append(p)
         bottom_v = os.path.join(tmp, "bottom_v.mp4")
