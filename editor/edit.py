@@ -220,7 +220,7 @@ def make_shots(segs, words):
 
 
 # ------------------------------------------------------------ 3. rosto
-def detect_faces(path, step=0.4):
+def detect_faces(path, step=0.25):
     """[(t, cx, cy, size)] no vídeo normalizado 1080x1920."""
     import cv2
     casc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
@@ -246,46 +246,74 @@ def detect_faces(path, step=0.4):
     return res
 
 
-HEAD_UP = 1.15     # topo da cabeça (cabelo) acima do centro do rosto detectado, em "tamanhos de rosto"
-HEAD_DOWN = 0.95   # queixo abaixo do centro do rosto
-MARGIN = 0.05      # folga mínima (fração da altura) acima/abaixo da cabeça, mesmo no zoom máximo
-FACE_Y = 0.42      # onde fica o centro do rosto na tela de baixo (fração da altura)
+HEAD_UP = 1.0      # topo do cabelo acima do centro do rosto detectado (em larguras de rosto)
+HEAD_DOWN = 0.95   # queixo + barba abaixo do centro do rosto
+MARGIN = 0.06      # folga mínima (fração da altura) acima do cabelo e abaixo do queixo, mesmo no zoom máximo
+HEAD_Y = 0.48      # centro da cabeça na tela de baixo (fração da altura)
 MAX_Z = max(ZOOM_LEVELS) + PUSH + PUNCH
 
 
 def crop_for(faces, s, e, src_w, src_h):
-    """Recorte da câmera + âncora do zoom. A cabeça inteira (cabelo até queixo) cabe com folga mesmo no
-    zoom máximo, e o zoom acontece em volta do rosto: nunca corta a testa."""
-    pts = [f for f in faces if s <= f[0] <= e] or faces
+    """Enquadramento de um plano. Considera TODO o movimento do rosto no plano (posição mais alta e mais baixa,
+    maior tamanho): a cabeça inteira, do cabelo à barba, cabe com folga o tempo todo, mesmo no zoom máximo.
+    Se não couber nem sem zoom, afasta a câmera (fundo desfocado nas laterais).
+    Retorna dict: cw, ch, x, y (recorte da gravação), ax, ay (âncora do zoom), zcap (zoom máximo seguro)."""
+    pts = [f for f in faces if s - 0.5 <= f[0] <= e + 0.5]
+    if not pts:
+        near = sorted(faces, key=lambda f: min(abs(f[0] - s), abs(f[0] - e)))[:5]
+        pts = near
     if pts:
+        med = statistics.median(p[3] for p in pts)
+        pts = [p for p in pts if 0.65 * med <= p[3] <= 1.5 * med] or pts   # tira detecções erradas
+        top = min(p[2] - HEAD_UP * p[3] for p in pts)
+        bot = max(p[2] + HEAD_DOWN * p[3] for p in pts)
         cx = statistics.median(p[1] for p in pts)
-        cy = statistics.median(p[2] for p in pts)
-        szs = sorted(p[3] for p in pts)
-        fs = szs[min(len(szs) - 1, int(len(szs) * 0.8))]   # tamanho maior (quando chega perto da câmera)
+        left = min(p[1] - 0.75 * p[3] for p in pts)
+        right = max(p[1] + 0.75 * p[3] for p in pts)
     else:
-        cx, cy, fs = src_w / 2, src_h * 0.45, src_w * 0.3
-    need_up = HEAD_UP * fs * MAX_Z / (FACE_Y - MARGIN)
-    need_dn = HEAD_DOWN * fs * MAX_Z / (1 - FACE_Y - MARGIN)
-    ch = max(need_up, need_dn, src_h * 0.45)
+        top, bot, cx = src_h * 0.2, src_h * 0.62, src_w / 2
+        left, right = cx - src_w * 0.3, cx + src_w * 0.3
+    span = bot - top
+    hc = (top + bot) / 2
+    # altura do recorte: a cabeça (com todo o movimento) ocupa no máx. 1-2*MARGIN da tela no zoom máximo
+    ch = max(span * MAX_Z / (1 - 2 * MARGIN), (right - left) * MAX_Z * BOT_H / W / (1 - 2 * MARGIN), src_h * 0.42)
     cw = ch * W / BOT_H
-    if cw > src_w:
-        cw = src_w
-        ch = cw * BOT_H / W
-    if ch > src_h:
-        ch = src_h
-        cw = ch * W / BOT_H
-    x = min(max(0, cx - cw / 2), src_w - cw)
-    # câmera sem espaço para afastar (recorte = largura toda): desce o rosto para a cabeça caber
-    y = min(cy - ch * FACE_Y, cy - HEAD_UP * fs - MARGIN * ch)
-    y = min(max(0, y), src_h - ch)
-    ax = min(max((cx - x) / cw, 0.0), 1.0)   # posição do rosto no recorte: âncora do zoom
-    ay = min(max((cy - y) / ch, 0.0), 1.0)
-    # zoom máximo que ainda mostra a cabeça inteira (zoom em volta do rosto)
-    zcap = min((ay - MARGIN) * ch / (HEAD_UP * fs), (1 - ay - MARGIN) * ch / (HEAD_DOWN * fs))
-    if (cy - HEAD_UP * fs - y) / ch < MARGIN:  # cabeça já colada no topo da gravação: zoom só cresce para baixo
-        ay, zcap = 0.0, 1.0
-    ev = lambda v: int(v) // 2 * 2
-    return ev(cw), ev(ch), ev(x), ev(y), ax, ay, max(1.0, zcap)
+    y = hc - ch * HEAD_Y
+    x = cx - cw / 2
+    if cw <= src_w and ch <= src_h:
+        x = min(max(0, x), src_w - cw)
+        y = min(max(0, y), src_h - ch)
+    elif ch <= src_h:
+        # afastado: evita faixa desfocada em cima/embaixo quando dá, sem tirar a cabeça da tela
+        lo, hi = max(0, bot - (1 - MARGIN) * ch), min(src_h - ch, top - MARGIN * ch)
+        if lo <= hi:
+            y = min(max(y, lo), hi)
+    # (se o recorte for maior que a gravação, o ffmpeg completa com fundo desfocado: ver bottom_filter)
+    ay = min(max((hc - y) / ch, 0.05), 0.95)
+    ax = min(max((cx - x) / cw, 0.05), 0.95)
+    # zoom máximo em volta do centro da cabeça que ainda mostra tudo com folga
+    up_room = ((hc - y) / ch - MARGIN) * ch / max(1.0, hc - top)
+    dn_room = ((y + ch - hc) / ch - MARGIN) * ch / max(1.0, bot - hc)
+    zcap = max(1.0, min(up_room, dn_room))
+    ev = lambda v: int(round(v)) // 2 * 2
+    return {"cw": ev(cw), "ch": ev(ch), "x": ev(x), "y": ev(y), "ax": ax, "ay": ay, "zcap": zcap}
+
+
+def bottom_filter(c, z, src_w, src_h):
+    """Filtro ffmpeg do plano de baixo. Recorte dentro da gravação: crop + zoom. Recorte maior que a gravação
+    (rosto muito perto da câmera): mostra a gravação inteira na altura necessária sobre fundo desfocado."""
+    cw, ch, x, y, ax, ay = c["cw"], c["ch"], c["x"], c["y"], c["ax"], c["ay"]
+    zoom = (f"scale=w='2*trunc({W}*{z}/2)':h='2*trunc({BOT_H}*{z}/2)':eval=frame:flags=bicubic,"
+            f"crop={W}:{BOT_H}:'(in_w-{W})*{ax:.3f}':'(in_h-{BOT_H})*{ay:.3f}'")
+    if cw <= src_w and ch <= src_h:
+        return f"crop={cw}:{ch}:{x}:{y},scale={W}:{BOT_H},{zoom},setsar=1"
+    # pega a faixa da gravação que cabe e reduz; laterais/topo completados com a própria imagem desfocada
+    f = BOT_H / ch                       # escala da gravação na tela de baixo
+    sw, sh = int(src_w * f) // 2 * 2, int(src_h * f) // 2 * 2
+    ox, oy = int(-x * f), int(-y * f)    # posição da gravação reduzida dentro da tela
+    return (f"split[a][b];[a]scale={W}:{BOT_H}:force_original_aspect_ratio=increase,crop={W}:{BOT_H},"
+            f"boxblur=30:2,eq=brightness=-0.06[bg];[b]scale={sw}:{sh}[fg];"
+            f"[bg][fg]overlay=x={ox}:y={oy},setsar=1")
 
 
 # ------------------------------------------------------------ 4. plano (título + b-rolls) via IA grátis do GitHub
@@ -882,16 +910,14 @@ def edit(src, out, words_json=None, fake_broll=False):
         parts = []
         for i, sh in enumerate(shots):
             d = sh["end"] - sh["start"]
-            cw, ch, x, y, ax, ay, zcap = crop_for(faces, sh["start"], sh["end"], W, H)
-            k = min(1.0, (zcap - 1) / (MAX_Z - 1))   # menos zoom quando não cabe a cabeça inteira
+            c = crop_for(faces, sh["start"], sh["end"], W, H)
+            k = min(1.0, (c["zcap"] - 1) / (MAX_Z - 1))   # menos zoom quando não cabe a cabeça inteira
             lvl = 1 + (ZOOM_LEVELS[i % len(ZOOM_LEVELS)] - 1) * k
             # zoom: nível do plano + "soco" rápido no começo + aproximação lenta contínua (a imagem nunca fica parada)
             z = f"({lvl:.4f}+{PUSH * k:.4f}*t/{d:.3f}+{PUNCH * k:.4f}*max(0,1-t/0.22))"
             p = os.path.join(tmp, f"bot{i:03d}.mp4")
             run(["ffmpeg", "-y", "-ss", f"{sh['start']:.3f}", "-i", norm, "-t", f"{d:.3f}", "-an",
-                 "-vf", f"crop={cw}:{ch}:{x}:{y},scale={W}:{BOT_H},"
-                        f"scale=w='2*trunc({W}*{z}/2)':h='2*trunc({BOT_H}*{z}/2)':eval=frame:flags=bicubic,"
-                        f"crop={W}:{BOT_H}:'(in_w-{W})*{ax:.3f}':'(in_h-{BOT_H})*{ay:.3f}',setsar=1",
+                 "-vf", bottom_filter(c, z, W, H),
                  "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", p])
             parts.append(p)
         bottom_v = os.path.join(tmp, "bottom_v.mp4")
