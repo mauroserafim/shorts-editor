@@ -1031,7 +1031,7 @@ def edit(src, out, words_json=None, fake_broll=False):
         run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", os.path.join(tmp, "t.txt"), "-c", "copy", top])
 
         ass = os.path.join(tmp, "caps.ass")
-        build_ass(out_words, title, total, ["Vídeos: Pexels"], ass)
+        build_ass(out_words, title, total, [], ass)  # sem créditos no fim (pedido do Mauro)
         ass_esc = ass.replace("\\", "/").replace(":", "\\:")
         sub = f"subtitles='{ass_esc}'" + (f":fontsdir='{FONTS_DIR}'" if FONTS_DIR else "")
         # setpts por número do quadro: os jump cuts emendados (-c copy) podem ter tempos bagunçados, o que no
