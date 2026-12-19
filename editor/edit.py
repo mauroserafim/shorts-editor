@@ -246,10 +246,10 @@ def detect_faces(path, step=0.25):
     return res
 
 
-HEAD_UP = 1.0      # topo do cabelo acima do centro do rosto detectado (em larguras de rosto)
-HEAD_DOWN = 0.95   # queixo + barba abaixo do centro do rosto
-MARGIN = 0.06      # folga mínima (fração da altura) acima do cabelo e abaixo do queixo, mesmo no zoom máximo
-HEAD_Y = 0.48      # centro da cabeça na tela de baixo (fração da altura)
+HEAD_UP = 0.8      # testa (linha do cabelo) acima do centro do rosto detectado (em larguras de rosto)
+HEAD_DOWN = 0.85   # queixo + barba abaixo do centro do rosto
+MARGIN = 0.04      # folga mínima (fração da altura) acima do cabelo e abaixo do queixo, mesmo no zoom máximo
+HEAD_Y = 0.50      # centro da cabeça na tela de baixo (fração da altura)
 MAX_Z = max(ZOOM_LEVELS) + PUSH + PUNCH
 
 
@@ -276,18 +276,20 @@ def crop_for(faces, s, e, src_w, src_h):
     span = bot - top
     hc = (top + bot) / 2
     # altura do recorte: a cabeça (com todo o movimento) ocupa no máx. 1-2*MARGIN da tela no zoom máximo
-    ch = max(span * MAX_Z / (1 - 2 * MARGIN), (right - left) * MAX_Z * BOT_H / W / (1 - 2 * MARGIN), src_h * 0.42)
+    ch = max(span * MAX_Z / (1 - 2 * MARGIN), src_h * 0.42)
     cw = ch * W / BOT_H
+    # nunca afasta além da gravação (fundo desfocado ficou estranho): no máximo a largura toda
+    if cw > src_w:
+        cw = src_w
+        ch = cw * BOT_H / W
+    if ch > src_h:
+        ch = src_h
+        cw = ch * W / BOT_H
     y = hc - ch * HEAD_Y
     x = cx - cw / 2
     if cw <= src_w and ch <= src_h:
         x = min(max(0, x), src_w - cw)
         y = min(max(0, y), src_h - ch)
-    elif ch <= src_h:
-        # afastado: evita faixa desfocada em cima/embaixo quando dá, sem tirar a cabeça da tela
-        lo, hi = max(0, bot - (1 - MARGIN) * ch), min(src_h - ch, top - MARGIN * ch)
-        if lo <= hi:
-            y = min(max(y, lo), hi)
     # (se o recorte for maior que a gravação, o ffmpeg completa com fundo desfocado: ver bottom_filter)
     ay = min(max((hc - y) / ch, 0.05), 0.95)
     ax = min(max((cx - x) / cw, 0.05), 0.95)
