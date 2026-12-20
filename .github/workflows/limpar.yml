@@ -1,0 +1,31 @@
+name: Limpar pastas
+
+on:
+  push:
+    paths: [".limpar"]   # o Claude dispara a limpeza mudando este arquivo
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: editar-shorts
+  cancel-in-progress: false
+
+env:
+  RCLONE_CONFIG_GDRIVE_TYPE: drive
+  RCLONE_CONFIG_GDRIVE_SCOPE: drive
+  RCLONE_CONFIG_GDRIVE_TOKEN: ${{ secrets.RCLONE_TOKEN }}
+  RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID: ${{ vars.DRIVE_FOLDER_ID || '1p7t0C2w6xKwEXuP6XcB8HMo69PS6-jO4' }}
+
+jobs:
+  limpar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Instalar rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+      - name: Mandar pra lixeira do Drive tudo da pasta Claude e de Claude/Prontos (pastas ficam)
+        run: |
+          echo "Antes:"; rclone lsf -R gdrive:
+          rclone delete gdrive: --drive-use-trash=true -v
+          echo "Depois:"; rclone lsf -R gdrive:
